@@ -1,14 +1,11 @@
 {
   "name": "chat-app",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "private": true,
-  "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start"
-  },
+  "scripts": { "dev": "next dev", "build": "next build", "start": "next start" },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
+    "chess.js": "^1.4.0",
     "next": "^15.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

@@ -2,7 +2,16 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
+import dynamic from 'next/dynamic';
 import './features.css';
+import './extras.css';
+import { Avatar, Icon, RoomAvatar, TopBar } from './ui';
+
+const ChessRoom = dynamic(() => import('./chess'), {
+  ssr: false,
+  loading: () => <p className="empty">Loading chess…</p>,
+});
+const AdminPanel = dynamic(() => import('./admin'), { ssr: false });
 
 const SELECT =
   'id, room_id, content, created_at, user_id, reply_to, attachment_url, attachment_name, attachment_kind, profiles(username)';
@@ -308,171 +317,6 @@ const mentions = (text, name) => {
   return clean ? new RegExp(`@${clean}\\b`, 'i').test(text || '') : false;
 };
 
-/* ---------- Icons ---------- */
-
-const ICONS = {
-  menu: <path d="M4 6h16M4 12h16M4 18h16" />,
-  refresh: (
-    <>
-      <path d="M21 2v6h-6" />
-      <path d="M21 13a9 9 0 1 1-3-7.7L21 8" />
-    </>
-  ),
-  arrowDown: <path d="M12 5v14M19 12l-7 7-7-7" />,
-  megaphone: (
-    <>
-      <path d="M3 11l18-5v12L3 14v-3z" />
-      <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
-    </>
-  ),
-  more: (
-    <>
-      <circle cx="12" cy="5" r="1.4" fill="currentColor" />
-      <circle cx="12" cy="12" r="1.4" fill="currentColor" />
-      <circle cx="12" cy="19" r="1.4" fill="currentColor" />
-    </>
-  ),
-  image: (
-    <>
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <circle cx="9" cy="9" r="2" />
-      <path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21" />
-    </>
-  ),
-  users: (
-    <>
-      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-      <circle cx="9" cy="7" r="4" />
-      <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
-    </>
-  ),
-  close: <path d="M6 6l12 12M18 6L6 18" />,
-  plus: <path d="M12 5v14M5 12h14" />,
-  check: <path d="M20 6L9 17l-5-5" />,
-  reply: (
-    <>
-      <path d="M9 14L4 9l5-5" />
-      <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-    </>
-  ),
-  bell: (
-    <>
-      <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
-      <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-    </>
-  ),
-  bellOff: (
-    <>
-      <path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" />
-      <path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7" />
-      <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-      <path d="M2 2l20 20" />
-    </>
-  ),
-  send: (
-    <>
-      <path d="M22 2L11 13" />
-      <path d="M22 2l-7 20-4-9-9-4 20-7z" />
-    </>
-  ),
-  paperclip: (
-    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-  ),
-  gif: (
-    <>
-      <rect x="3" y="5" width="18" height="14" rx="3" />
-      <text x="12" y="15" textAnchor="middle" fontSize="7" fontWeight="700" stroke="none" fill="currentColor">
-        GIF
-      </text>
-    </>
-  ),
-  settings: (
-    <>
-      <path d="M3 6h10M17 6h4M3 12h4M11 12h10M3 18h12M19 18h2" />
-      <circle cx="15" cy="6" r="2" />
-      <circle cx="9" cy="12" r="2" />
-      <circle cx="17" cy="18" r="2" />
-    </>
-  ),
-  userPlus: (
-    <>
-      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-      <circle cx="9" cy="7" r="4" />
-      <path d="M19 8v6M22 11h-6" />
-    </>
-  ),
-  logout: (
-    <>
-      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-      <path d="M16 17l5-5-5-5M21 12H9" />
-    </>
-  ),
-  download: <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />,
-  file: (
-    <>
-      <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
-      <path d="M14 2v6h6" />
-    </>
-  ),
-  sun: (
-    <>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-    </>
-  ),
-  moon: <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />,
-  monitor: (
-    <>
-      <rect x="2" y="3" width="20" height="14" rx="2" />
-      <path d="M8 21h8M12 17v4" />
-    </>
-  ),
-};
-
-function Icon({ name, size = 22 }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      {ICONS[name]}
-    </svg>
-  );
-}
-
-function Avatar({ name, size = 32 }) {
-  let hue = 0;
-  for (const ch of name) hue = (hue * 31 + ch.charCodeAt(0)) % 360;
-  return (
-    <span
-      className="avatar"
-      style={{ '--s': `${size}px`, background: `hsl(${hue} 45% 38%)` }}
-      aria-hidden="true"
-    >
-      {(name.trim()[0] || '?').toUpperCase()}
-    </span>
-  );
-}
-
-function RoomAvatar({ room, size = 36 }) {
-  if (room.is_announcement) {
-    return (
-      <span className="avatar" style={{ '--s': `${size}px`, background: 'var(--accent)' }} aria-hidden="true">
-        <Icon name="megaphone" size={Math.round(size * 0.5)} />
-      </span>
-    );
-  }
-  return <Avatar name={room.name} size={size} />;
-}
-
 const fmtTime = (iso, clock24) =>
   new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: !clock24 });
 
@@ -655,6 +499,7 @@ function App({ user }) {
   const [bgImage, setBgImage] = useState(null);
   const [tabIcon, setTabIcon] = useState(null);
   const [online, setOnline] = useState(() => new Set());
+  const [adminOpen, setAdminOpen] = useState(false);
 
   // Latest values for use inside long-lived listeners.
   const settingsRef = useRef(settings);
@@ -721,6 +566,7 @@ function App({ user }) {
     const onKey = (e) => {
       if (e.key === 'Escape') {
         setSettingsOpen(false);
+        setAdminOpen(false);
         setDrawer(false);
       }
     };
@@ -750,7 +596,7 @@ function App({ user }) {
     async (selectId) => {
       const { data } = await supabase
         .from('room_members')
-        .select('rooms(id, name, is_general, is_announcement, slowmode_seconds)')
+        .select('rooms(id, name, is_general, is_announcement, is_chess, slowmode_seconds)')
         .eq('user_id', user.id);
       const list = (data ?? [])
         .map((r) => r.rooms)
@@ -759,6 +605,7 @@ function App({ user }) {
           (a, b) =>
             Number(b.is_announcement) - Number(a.is_announcement) ||
             Number(b.is_general) - Number(a.is_general) ||
+            Number(b.is_chess) - Number(a.is_chess) ||
             a.name.localeCompare(b.name)
         );
       setRooms(list);
@@ -906,6 +753,10 @@ function App({ user }) {
   const room = rooms.find((r) => r.id === activeId);
   const othersUnread = Object.entries(unread).some(([id, n]) => n > 0 && id !== activeId);
   const openMenu = () => setDrawer(true);
+  const openAdmin = () => {
+    setDrawer(false);
+    setAdminOpen(true);
+  };
   const openSettings = () => {
     setDrawer(false);
     setSettingsOpen(true);
@@ -967,6 +818,11 @@ function App({ user }) {
             <strong>{username}</strong>
             <span className="muted small">{user.email}</span>
           </div>
+          {isAdmin && (
+            <button className="iconbtn" onClick={openAdmin} aria-label="Dev panel">
+              <Icon name="shield" />
+            </button>
+          )}
           <button className="iconbtn" onClick={openSettings} aria-label="Settings">
             <Icon name="settings" />
           </button>
@@ -974,7 +830,16 @@ function App({ user }) {
       </aside>
 
       <main className="main">
-        {room ? (
+        {room?.is_chess ? (
+          <ChessRoom
+            key={room.id}
+            user={user}
+            online={online}
+            dot={othersUnread}
+            onMenu={openMenu}
+            onSettings={openSettings}
+          />
+        ) : room ? (
           <Room
             key={room.id}
             user={user}
@@ -1033,34 +898,11 @@ function App({ user }) {
           onClose={() => setSettingsOpen(false)}
         />
       )}
-    </div>
-  );
-}
 
-function TopBar({ onMenu, onSettings, avatar, title, subtitle, onSubtitle, dot, children }) {
-  return (
-    <header className="topbar">
-      <button className="iconbtn" onClick={onMenu} aria-label={dot ? 'Open chat list (unread messages)' : 'Open chat list'}>
-        <Icon name="menu" />
-        {dot && <span className="dot" />}
-      </button>
-      {avatar}
-      <div className="titles">
-        <strong>{title}</strong>
-        {subtitle &&
-          (onSubtitle ? (
-            <button className="subtitle" onClick={onSubtitle}>
-              {subtitle}
-            </button>
-          ) : (
-            <span className="muted small members">{subtitle}</span>
-          ))}
-      </div>
-      {children}
-      <button className="iconbtn" onClick={onSettings} aria-label="Settings">
-        <Icon name="settings" />
-      </button>
-    </header>
+      {adminOpen && isAdmin && (
+        <AdminPanel me={user.id} online={online} onClose={() => setAdminOpen(false)} />
+      )}
+    </div>
   );
 }
 
@@ -2173,7 +2015,7 @@ function Room({
         </>
       )}
 
-      <div className={`msgwrap${hasBg ? ' has-bg' : ''}`} style={bg}>
+      <div className={`msgwrap${hasMore || hasBg ? '' : ''}${hasBg ? ' has-bg' : ''}`} style={bg}>
         <ol className="messages" ref={listRef} onScroll={onScroll}>
           {hasMore && (
             <li className="older">

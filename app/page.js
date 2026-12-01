@@ -500,6 +500,8 @@ function App({ user }) {
   const [tabIcon, setTabIcon] = useState(null);
   const [online, setOnline] = useState(() => new Set());
   const [adminOpen, setAdminOpen] = useState(false);
+  const [chessTurns, setChessTurns] = useState(0);
+  const [chessFocus, setChessFocus] = useState(null);
 
   // Latest values for use inside long-lived listeners.
   const settingsRef = useRef(settings);
@@ -513,6 +515,8 @@ function App({ user }) {
   const nameCache = useRef({});
   const readMap = useRef({});
   const busRef = useRef(new Set()); // open chats subscribe here for live messages
+  const myGames = useRef(new Map()); // my chess games in progress
+  const viewGameRef = useRef(null); // chess game currently on screen
 
   useEffect(() => {
     const s = loadSettings();
@@ -739,19 +743,117 @@ function App({ user }) {
     };
   }, [user.id]);
 
+  /* ----- Chess: tell me when it is my move ----- */
+
+  useEffect(() => {
+    let cancelled = false;
+    const isMine = (g) => g.white_id === user.id || g.black_id === user.id;
+    const myColor = (g) => (g.white_id === user.id ? 'w' : 'b');
+    const myTurn = (g) => g.status === 'active' && isMine(g) && (g.fen || '').split(' ')[1] === myColor(g);
+    const recount = () => setChessTurns([...myGames.current.values()].filter(myTurn).length);
+
+    supabase
+      .from('chess_games')
+      .select('*')
+      .eq('status', 'active')
+      .or(`white_id.eq.${user.id},black_id.eq.${user.id}`)
+      .then(({ data }) => {
+        if (cancelled) return;
+        (data ?? []).forEach((g) => myGames.current.set(g.id, g));
+        recount();
+      });
+
+    const channel = supabase
+      .channel('chess-alerts')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chess_games' }, async (payload) => {
+        if (payload.eventType === 'DELETE') {
+          myGames.current.delete(payload.old.id);
+          recount();
+          return;
+        }
+        const g = payload.new;
+        if (!isMine(g)) return;
+        const prev = myGames.current.get(g.id);
+        if (g.status === 'active') myGames.current.set(g.id, g);
+        else myGames.current.delete(g.id);
+        recount();
+
+        const opponentId = g.white_id === user.id ? g.black_id : g.white_id;
+        let opp = nameCache.current[opponentId];
+        if (!opp && opponentId) {
+          const { data } = await supabase.from('profiles').select('username').eq('id', opponentId).single();
+          opp = data?.username;
+          if (opp) nameCache.current[opponentId] = opp;
+        }
+        const who = opp ?? 'Your opponent';
+        const moves = g.moves ?? [];
+        const lastMoverIsMe = (moves.length % 2 === 1) === (g.white_id === user.id);
+        const iWon =
+          (g.result === 'white' && g.white_id === user.id) || (g.result === 'black' && g.black_id === user.id);
+
+        let text = null;
+        if (g.status === 'active' && !prev && g.creator_id === user.id) {
+          text = myTurn(g) ? `${who} joined your game. You move first.` : `${who} joined your game.`;
+        } else if (g.status === 'active' && prev && prev.fen !== g.fen && myTurn(g)) {
+          text = `${who} played ${moves[moves.length - 1] ?? 'a move'}. Your move.`;
+        } else if (g.status === 'finished' && prev) {
+          const how = g.reason ? ` (${g.reason})` : '';
+          const worthTelling = g.reason === 'resignation' ? iWon : g.reason === 'timeout' ? true : !lastMoverIsMe;
+          if (worthTelling) {
+            text =
+              g.result === 'draw'
+                ? `Your game with ${who} ended in a draw${how}.`
+                : iWon
+                  ? `You won against ${who}${how}.`
+                  : `You lost to ${who}${how}.`;
+          }
+        }
+        if (!text) return;
+
+        const s = settingsRef.current;
+        const chessRoom = roomsRef.current.find((r) => r.is_chess);
+        if (s.notify === 'off' || (chessRoom && (s.muted || []).includes(chessRoom.id))) return;
+        if (viewGameRef.current === g.id && !document.hidden) return; // you are looking at it
+
+        if (s.sound) ping();
+        if (document.hidden) {
+          if (s.desktop && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            try {
+              const n = new Notification('Chess', { body: text, tag: `chess-${g.id}` });
+              n.onclick = () => {
+                window.focus();
+                if (chessRoom) setActiveId(chessRoom.id);
+                setChessFocus(g.id);
+                n.close();
+              };
+            } catch {}
+          }
+        } else if (chessRoom) {
+          setToast({ id: `${g.id}-${g.updated_at}`, roomId: chessRoom.id, gameId: g.id, title: 'Chess', body: text });
+        }
+      })
+      .subscribe();
+    return () => {
+      cancelled = true;
+      supabase.removeChannel(channel);
+    };
+  }, [user.id]);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(t);
   }, [toast]);
 
-  const totalUnread = Object.values(unread).reduce((a, b) => a + b, 0);
+  const totalUnread = Object.values(unread).reduce((a, b) => a + b, 0) + chessTurns;
   useEffect(() => {
     applyTab(settings, tabIcon, totalUnread);
   }, [settings.tabTitle, settings.tabEmoji, settings.tabImage, tabIcon, totalUnread]);
 
   const room = rooms.find((r) => r.id === activeId);
-  const othersUnread = Object.entries(unread).some(([id, n]) => n > 0 && id !== activeId);
+  const othersUnread =
+    Object.entries(unread).some(([id, n]) => n > 0 && id !== activeId) || (chessTurns > 0 && !room?.is_chess);
+  const badgeFor = (r) => (r.is_chess ? chessTurns : unread[r.id] || 0);
   const openMenu = () => setDrawer(true);
   const openAdmin = () => {
     setDrawer(false);
@@ -802,9 +904,12 @@ function App({ user }) {
               >
                 <RoomAvatar room={r} size={36} />
                 <span className="rname">{r.name}</span>
-                {unread[r.id] > 0 && (
-                  <span className="badge" aria-label={`${unread[r.id]} unread`}>
-                    {unread[r.id] > 99 ? '99+' : unread[r.id]}
+                {badgeFor(r) > 0 && (
+                  <span
+                    className="badge"
+                    aria-label={r.is_chess ? `${badgeFor(r)} games waiting for your move` : `${badgeFor(r)} unread`}
+                  >
+                    {badgeFor(r) > 99 ? '99+' : badgeFor(r)}
                   </span>
                 )}
               </button>
@@ -836,6 +941,9 @@ function App({ user }) {
             user={user}
             online={online}
             dot={othersUnread}
+            viewRef={viewGameRef}
+            focusId={chessFocus}
+            onFocusDone={() => setChessFocus(null)}
             onMenu={openMenu}
             onSettings={openSettings}
           />
@@ -876,6 +984,7 @@ function App({ user }) {
           className="toast"
           onClick={() => {
             setActiveId(toast.roomId);
+            if (toast.gameId) setChessFocus(toast.gameId);
             setToast(null);
           }}
         >

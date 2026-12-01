@@ -9,6 +9,10 @@ const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
 const PIECE_NAME = { k: 'king', q: 'queen', r: 'rook', b: 'bishop', n: 'knight', p: 'pawn' };
 const FILES = 'abcdefgh';
 const CHESS_ROOM = { name: 'Chess', is_chess: true };
+const TIMES = [null, 60, 300, 600, 900, 1800, 3600];
+const PROMO_ORDER = ['q', 'n', 'r', 'b'];
+
+const tcLabel = (s) => (s ? `${s / 60} min` : 'No timer');
 
 function safeChess(fen) {
   try {
@@ -20,6 +24,23 @@ function safeChess(fen) {
 
 const sideToMove = (g) => (g.fen || '').split(' ')[1];
 const byRecent = (a, b) => new Date(b.updated_at) - new Date(a.updated_at);
+
+function fmtClock(ms) {
+  if (ms == null) return null;
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+}
+
+function record(st) {
+  if (!st) return 'No games yet';
+  const total = st.wins + st.losses + st.draws;
+  if (!total) return 'No games yet';
+  return `${st.wins}W ${st.losses}L ${st.draws}D, ${Math.round((st.wins / total) * 100)}% wins`;
+}
 
 /* ---------- The board ---------- */
 
@@ -78,7 +99,7 @@ function Board({
   );
 }
 
-function PlayerBar({ name, id, toMove, online, label }) {
+function PlayerBar({ name, id, toMove, online, label, rec, clock, low }) {
   return (
     <div className={toMove ? 'pbar turn' : 'pbar'}>
       <span className="avwrap">
@@ -87,31 +108,123 @@ function PlayerBar({ name, id, toMove, online, label }) {
       </span>
       <div className="pname">
         <strong>{name}</strong>
-        <span className="muted small">{label}</span>
+        <span className="muted small">
+          {label} · {rec}
+        </span>
       </div>
-      {toMove && <span className="tag">To move</span>}
+      {clock && <span className={`clock${toMove ? ' running' : ''}${low ? ' low' : ''}`}>{clock}</span>}
     </div>
+  );
+}
+
+/* ---------- Chat for one game (players and spectators) ---------- */
+
+function GameChat({ gameId, user, names }) {
+  const [msgs, setMsgs] = useState([]);
+  const [text, setText] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const listRef = useRef(null);
+
+  const load = useCallback(async () => {
+    const { data } = await supabase
+      .from('chess_chat')
+      .select('id, user_id, content, created_at')
+      .eq('game_id', gameId)
+      .order('id', { ascending: false })
+      .limit(60);
+    setMsgs((data ?? []).reverse());
+  }, [gameId]);
+
+  useEffect(() => {
+    load();
+    const channel = supabase
+      .channel(`chess-chat-${gameId}`)
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'chess_chat', filter: `game_id=eq.${gameId}` },
+        (payload) =>
+          setMsgs((prev) => (prev.some((m) => m.id === payload.new.id) ? prev : [...prev, payload.new].slice(-80)))
+      )
+      .subscribe();
+    const t = setInterval(load, 6000); // backup for the live connection
+    return () => {
+      supabase.removeChannel(channel);
+      clearInterval(t);
+    };
+  }, [gameId, load]);
+
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [msgs.length]);
+
+  async function send(e) {
+    e.preventDefault();
+    const body = text.trim();
+    if (!body || busy) return;
+    setBusy(true);
+    setError('');
+    const { error } = await supabase.rpc('chess_say', { gid: gameId, body });
+    setBusy(false);
+    if (error) {
+      setError(error.message);
+      return;
+    }
+    setText('');
+    load();
+  }
+
+  return (
+    <section className="gchat" aria-label="Game chat">
+      <h3>Game chat</h3>
+      <ul className="gchat-list" ref={listRef}>
+        {msgs.length === 0 && <li className="muted small">No messages yet. Say hi to your opponent.</li>}
+        {msgs.map((m) => (
+          <li key={m.id} className="gmsg">
+            <strong>{m.user_id === user.id ? 'You' : names[m.user_id] ?? 'Someone'}</strong> {m.content}
+          </li>
+        ))}
+      </ul>
+      {error && <p className="error small" role="alert">{error}</p>}
+      <form className="gchat-form" onSubmit={send}>
+        <input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="Message everyone watching this game"
+          maxLength={300}
+          aria-label="Game chat message"
+        />
+        <button className="primary small-btn" disabled={!text.trim() || busy}>
+          Send
+        </button>
+      </form>
+    </section>
   );
 }
 
 /* ---------- One game ---------- */
 
-function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
+function GameView({ game, names, user, online, stats, offset, onJoin, onCancel, onSync }) {
   const [pending, setPending] = useState(null);
   const [selected, setSelected] = useState(null);
   const [promo, setPromo] = useState(null);
   const [error, setError] = useState('');
   const [flip, setFlip] = useState(false);
   const [drag, setDrag] = useState(null);
+  const [, force] = useState(0);
   const movesRef = useRef(null);
   const boardRef = useRef(null);
   const dragRef = useRef(null);
+  const claimedRef = useRef(false);
+  const checkRef = useRef(null);
 
   // A fresh position from the server replaces our guess.
   useEffect(() => {
     setPending(null);
     setSelected(null);
     setPromo(null);
+    claimedRef.current = false;
   }, [game.fen, game.status]);
 
   const fen = pending?.fen ?? game.fen;
@@ -122,6 +235,7 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
   const live = game.status === 'active' && !over;
   const myTurn = live && myColor === turn && !pending;
   const flipped = (myColor === 'b') !== flip;
+  const moveCount = (game.moves ?? []).length;
 
   const targets = useMemo(
     () => (selected && myTurn ? chess.moves({ square: selected, verbose: true }) : []),
@@ -153,8 +267,42 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
     if (el) el.scrollLeft = el.scrollWidth;
   }, [sans.length]);
 
+  /* ----- Clocks ----- */
+
+  const nowMs = Date.now() + offset;
+  const remaining = (color) => {
+    if (!game.time_control) return null;
+    const base = color === 'w' ? game.white_ms : game.black_ms;
+    if (base == null) return null;
+    if (pending && color === myColor && pending.myMs != null) return pending.myMs;
+    const running = live && !pending && game.clock_at && moveCount > 0 && turn === color;
+    return running ? base - (nowMs - new Date(game.clock_at).getTime()) : base;
+  };
+
+  // If the side to move is out of time, ask the server to end the game.
+  checkRef.current = () => {
+    if (!live || pending || !game.time_control || !game.clock_at || moveCount === 0) return;
+    if (remaining(turn) <= 0 && !claimedRef.current) {
+      claimedRef.current = true;
+      supabase.rpc('chess_claim_timeout', { gid: game.id }).then(() => {
+        onSync();
+        setTimeout(() => {
+          claimedRef.current = false;
+        }, 3000);
+      });
+    }
+  };
+  useEffect(() => {
+    if (!game.time_control || !live) return;
+    const t = setInterval(() => {
+      checkRef.current();
+      force((n) => n + 1);
+    }, 250);
+    return () => clearInterval(t);
+  }, [game.time_control, live]);
+
   let status;
-  if (game.status === 'open') status = 'Waiting for an opponent…';
+  if (game.status === 'open') status = `Waiting for an opponent… (${tcLabel(game.time_control)})`;
   else if (game.status === 'cancelled') status = 'This challenge was cancelled.';
   else if (over) {
     const res = pending?.finished ? pending.result : game.result;
@@ -194,7 +342,8 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
       }
     }
     const newFen = c.fen();
-    setPending({ fen: newFen, from, to, san: mv.san, finished, result, reason });
+    const myMs = game.time_control ? remaining(myColor) : null;
+    setPending({ fen: newFen, from, to, san: mv.san, finished, result, reason, myMs });
     const { error } = await supabase.rpc('chess_move', {
       gid: game.id,
       new_fen: newFen,
@@ -231,7 +380,7 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
 
   // Tap a piece, then a square. Also used by the keyboard.
   function tap(sq) {
-    if (!myTurn) return;
+    if (!myTurn || promo) return;
     const hit = targets.find((m) => m.to === sq);
     if (hit) {
       chooseMove(selected, sq, hit);
@@ -244,7 +393,7 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
 
   const handlers = {
     onPointerDown(e) {
-      if (!myTurn || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      if (!myTurn || promo || (e.pointerType === 'mouse' && e.button !== 0)) return;
       const sq = squareAt(e.clientX, e.clientY);
       if (!sq) return;
       const hit = selected ? targets.find((m) => m.to === sq) : null;
@@ -306,6 +455,14 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
     },
   };
 
+  // Escape closes the promotion popup.
+  useEffect(() => {
+    if (!promo) return;
+    const onKey = (e) => e.key === 'Escape' && setPromo(null);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [promo]);
+
   async function resign() {
     if (!window.confirm('Resign this game?')) return;
     const { error } = await supabase.rpc('chess_resign', { gid: game.id });
@@ -316,33 +473,84 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
   const pairs = [];
   for (let i = 0; i < sans.length; i += 2) pairs.push([i / 2 + 1, sans[i], sans[i + 1]]);
 
-  const topIsWhite = flipped;
-  const top = topIsWhite
-    ? { name: whiteName, id: game.white_id, color: 'w', label: 'White' }
-    : { name: blackName, id: game.black_id, color: 'b', label: 'Black' };
-  const bottom = topIsWhite
-    ? { name: blackName, id: game.black_id, color: 'b', label: 'Black' }
-    : { name: whiteName, id: game.white_id, color: 'w', label: 'White' };
+  const seat = (color) =>
+    color === 'w'
+      ? { name: whiteName, id: game.white_id, color: 'w', label: 'White' }
+      : { name: blackName, id: game.black_id, color: 'b', label: 'Black' };
+  const top = seat(flipped ? 'w' : 'b');
+  const bottom = seat(flipped ? 'b' : 'w');
+  const barProps = (s) => {
+    const ms = remaining(s.color);
+    return {
+      ...s,
+      online,
+      rec: record(stats_for(s.id)),
+      toMove: live && turn === s.color,
+      clock: fmtClock(ms),
+      low: live && ms != null && ms < 20000,
+    };
+  };
+  function stats_for(id) {
+    return id ? stats[id] : null;
+  }
+
   const isCreator = game.creator_id === user.id;
   const ghostPiece = drag ? chess.get(drag.from) : null;
 
+  // Chess.com-style promotion popup: a column of pieces over the file of the pawn.
+  let promoStyle = null;
+  let promoFromTop = true;
+  if (promo) {
+    const col = FILES.indexOf(promo.to[0]);
+    const rankIndex = 8 - Number(promo.to[1]);
+    const visualCol = flipped ? 7 - col : col;
+    const visualRow = flipped ? 7 - rankIndex : rankIndex;
+    promoFromTop = visualRow < 4;
+    promoStyle = { left: `${visualCol * 12.5}%` };
+  }
+
   return (
     <div className="gamewrap">
-      <PlayerBar {...top} online={online} toMove={live && turn === top.color} />
-      <Board
-        boardRef={boardRef}
-        chess={chess}
-        flipped={flipped}
-        selected={selected}
-        targets={targets}
-        lastFrom={lastFrom}
-        lastTo={lastTo}
-        checkSquare={checkSquare}
-        dragFrom={drag?.from ?? null}
-        handlers={handlers}
-        onKeySquare={tap}
-      />
-      <PlayerBar {...bottom} online={online} toMove={live && turn === bottom.color} />
+      <PlayerBar {...barProps(top)} />
+
+      <div className="boardwrap">
+        <Board
+          boardRef={boardRef}
+          chess={chess}
+          flipped={flipped}
+          selected={selected}
+          targets={targets}
+          lastFrom={lastFrom}
+          lastTo={lastTo}
+          checkSquare={checkSquare}
+          dragFrom={drag?.from ?? null}
+          handlers={handlers}
+          onKeySquare={tap}
+        />
+        {promo && (
+          <>
+            <button className="promo-scrim" aria-label="Cancel promotion" onClick={() => setPromo(null)} />
+            <div
+              className={`promo-col ${promoFromTop ? 'top' : 'bottom'}`}
+              style={promoStyle}
+              role="group"
+              aria-label="Promote the pawn to"
+            >
+              {PROMO_ORDER.map((p) => (
+                <button key={p} type="button" onClick={() => play(promo.from, promo.to, p)}>
+                  <span className={`pc ${myColor}`}>
+                    {GLYPH[p]}
+                    {'\uFE0E'}
+                  </span>
+                  <span className="sr">{PIECE_NAME[p]}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      <PlayerBar {...barProps(bottom)} />
 
       {drag && ghostPiece && (
         <span
@@ -359,23 +567,6 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
         {status}
       </p>
       {error && <p className="error" role="alert">{error}</p>}
-
-      {promo && (
-        <div className="promo" role="group" aria-label="Promote the pawn to">
-          {['q', 'r', 'b', 'n'].map((p) => (
-            <button key={p} type="button" onClick={() => play(promo.from, promo.to, p)}>
-              <span className={`pc ${myColor}`}>
-                {GLYPH[p]}
-                {'\uFE0E'}
-              </span>
-              <span className="sr">{PIECE_NAME[p]}</span>
-            </button>
-          ))}
-          <button type="button" className="outline small-btn" onClick={() => setPromo(null)}>
-            Cancel
-          </button>
-        </div>
-      )}
 
       <div className="gamebtns">
         <button className="outline small-btn" onClick={() => setFlip((f) => !f)}>
@@ -410,6 +601,8 @@ function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
           </li>
         ))}
       </ol>
+
+      <GameChat gameId={game.id} user={user} names={names} />
     </div>
   );
 }
@@ -432,7 +625,9 @@ function GameRow({ g, names, user, online, onOpen, onJoin, onCancel }) {
         </span>
         <div className="grow-main static">
           <strong>{g.creator_id === user.id ? 'Your challenge' : creatorName}</strong>
-          <span className="muted small">Wants to play as {side}. Anyone can join.</span>
+          <span className="muted small">
+            Plays {side}. {tcLabel(g.time_control)}. Anyone can join.
+          </span>
         </div>
         {g.creator_id === user.id ? (
           <button className="outline small-btn" onClick={() => onCancel(g.id)}>
@@ -454,7 +649,7 @@ function GameRow({ g, names, user, online, onOpen, onJoin, onCancel }) {
         ? `Draw (${g.reason})`
         : `${g.result === 'white' ? nm(g.white_id) : nm(g.black_id)} won (${g.reason})`;
   } else if (g.status === 'active') {
-    summary = `${(g.moves ?? []).length} moves`;
+    summary = `${(g.moves ?? []).length} moves, ${tcLabel(g.time_control)}`;
   }
 
   return (
@@ -470,11 +665,14 @@ function GameRow({ g, names, user, online, onOpen, onJoin, onCancel }) {
   );
 }
 
-export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
+export default function ChessRoom({ user, online, dot, onMenu, onSettings, viewRef, focusId, onFocusDone }) {
   const [games, setGames] = useState([]);
   const [names, setNames] = useState({});
+  const [stats, setStats] = useState({});
+  const [offset, setOffset] = useState(0);
   const [openId, setOpenId] = useState(null);
   const [choosing, setChoosing] = useState(false);
+  const [seconds, setSeconds] = useState(null);
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
 
@@ -499,9 +697,20 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
     setNames(Object.fromEntries((data ?? []).map((p) => [p.id, p.username])));
   }, []);
 
+  const loadStats = useCallback(async () => {
+    const { data } = await supabase.from('chess_stats').select('*');
+    setStats(Object.fromEntries((data ?? []).map((s) => [s.user_id, s])));
+  }, []);
+
   useEffect(() => {
     loadGames();
     loadNames();
+    loadStats();
+    // How far the server's clock is from this device's clock, for fair timers.
+    const t0 = Date.now();
+    supabase.rpc('server_time').then(({ data }) => {
+      if (data) setOffset(new Date(data).getTime() - (t0 + Date.now()) / 2);
+    });
     const channel = supabase
       .channel('chess-games')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chess_games' }, (payload) => {
@@ -516,7 +725,29 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [loadGames, loadNames]);
+  }, [loadGames, loadNames, loadStats]);
+
+  // Refresh the win rates when a game finishes.
+  const finishedCount = games.filter((g) => g.status === 'finished').length;
+  useEffect(() => {
+    loadStats();
+  }, [finishedCount, loadStats]);
+
+  // Tell the rest of the app which game is on screen (so it does not notify about it).
+  useEffect(() => {
+    if (viewRef) viewRef.current = openId;
+    return () => {
+      if (viewRef) viewRef.current = null;
+    };
+  }, [openId, viewRef]);
+
+  // Opened from a notification.
+  useEffect(() => {
+    if (focusId) {
+      setOpenId(focusId);
+      onFocusDone?.();
+    }
+  }, [focusId, onFocusDone]);
 
   // While a game is open, check it every few seconds as a backup for the live connection.
   useEffect(() => {
@@ -545,7 +776,7 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
   async function create(color) {
     setChoosing(false);
     setError('');
-    const { data, error } = await supabase.rpc('chess_create', { color });
+    const { data, error } = await supabase.rpc('chess_create', { color, seconds });
     if (error) {
       setError(error.message);
       return;
@@ -581,6 +812,16 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
   const done = games.filter((g) => g.status === 'finished').slice(0, 8);
   const openGame = openId ? games.find((g) => g.id === openId) : null;
 
+  const board = useMemo(
+    () =>
+      Object.values(stats)
+        .map((s) => ({ ...s, total: s.wins + s.losses + s.draws }))
+        .filter((s) => s.total > 0)
+        .sort((a, b) => b.wins / b.total - a.wins / a.total || b.total - a.total)
+        .slice(0, 10),
+    [stats]
+  );
+
   const rowProps = { names, user, online, onOpen: setOpenId, onJoin: join, onCancel: cancel };
 
   return (
@@ -611,6 +852,8 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
               names={names}
               user={user}
               online={online}
+              stats={stats}
+              offset={offset}
               onJoin={join}
               onCancel={cancel}
               onSync={() => refreshGame(openGame.id)}
@@ -626,24 +869,34 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
                   New game
                 </button>
               ) : (
-                <div className="choose" role="group" aria-label="Play as">
-                  <span>Play as</span>
-                  <button className="outline small-btn" onClick={() => create('white')}>
-                    White
-                  </button>
-                  <button className="outline small-btn" onClick={() => create('black')}>
-                    Black
-                  </button>
-                  <button className="outline small-btn" onClick={() => create('random')}>
-                    Random
-                  </button>
-                  <button className="link" onClick={() => setChoosing(false)}>
-                    Cancel
-                  </button>
+                <div className="newgame">
+                  <strong>Time per player</strong>
+                  <div className="timechips" role="group" aria-label="Time per player">
+                    {TIMES.map((t) => (
+                      <button key={String(t)} type="button" aria-pressed={seconds === t} onClick={() => setSeconds(t)}>
+                        {tcLabel(t)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="choose" role="group" aria-label="Play as">
+                    <span>Play as</span>
+                    <button className="outline small-btn" onClick={() => create('white')}>
+                      White
+                    </button>
+                    <button className="outline small-btn" onClick={() => create('black')}>
+                      Black
+                    </button>
+                    <button className="outline small-btn" onClick={() => create('random')}>
+                      Random
+                    </button>
+                    <button className="link" onClick={() => setChoosing(false)}>
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               )}
               <p className="hint-text">
-                Start a game and anyone in the chat can accept it. There is no clock, so you can play whenever.
+                Start a game and anyone in the chat can accept it. Your record: {record(stats[user.id])}.
               </p>
             </div>
 
@@ -678,6 +931,25 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
                     <GameRow key={g.id} g={g} {...rowProps} />
                   ))}
                 </ul>
+              </section>
+            )}
+
+            {board.length > 0 && (
+              <section className="sect">
+                <h3>Leaderboard</h3>
+                <ol className="lb">
+                  {board.map((s, i) => (
+                    <li key={s.user_id}>
+                      <span className="rank">{i + 1}</span>
+                      <Avatar name={names[s.user_id] ?? '?'} size={28} />
+                      <span className="lb-name">{names[s.user_id] ?? 'Someone'}</span>
+                      <span className="muted small">
+                        {s.wins}W {s.losses}L {s.draws}D
+                      </span>
+                      <span className="pct">{Math.round((s.wins / s.total) * 100)}%</span>
+                    </li>
+                  ))}
+                </ol>
               </section>
             )}
 

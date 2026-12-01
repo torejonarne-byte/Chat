@@ -19,42 +19,55 @@ function safeChess(fen) {
 }
 
 const sideToMove = (g) => (g.fen || '').split(' ')[1];
+const byRecent = (a, b) => new Date(b.updated_at) - new Date(a.updated_at);
 
 /* ---------- The board ---------- */
 
-function Board({ chess, flipped, selected, targets, lastFrom, lastTo, checkSquare, onSquare }) {
+function Board({
+  boardRef,
+  chess,
+  flipped,
+  selected,
+  targets,
+  lastFrom,
+  lastTo,
+  checkSquare,
+  dragFrom,
+  handlers,
+  onKeySquare,
+}) {
   const rows = chess.board();
   const order = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
   const targetSet = new Set(targets.map((t) => t.to));
   return (
-    <div className="board" role="group" aria-label="Chess board">
+    <div className="board" ref={boardRef} role="group" aria-label="Chess board" {...handlers}>
       {order.flatMap((r) =>
         order.map((f) => {
           const sq = FILES[f] + (8 - r);
           const cell = rows[r][f];
-          const classes = ['sq', (r + f) % 2 ? 'dark' : 'light'];
-          if (selected === sq) classes.push('sel');
-          if (sq === lastFrom || sq === lastTo) classes.push('last');
-          if (sq === checkSquare) classes.push('check');
-          if (targetSet.has(sq)) classes.push(cell ? 'cap' : 'dot');
           const bottomRow = r === (flipped ? 0 : 7);
           const leftCol = f === (flipped ? 7 : 0);
           return (
             <button
               key={sq}
               type="button"
-              className={classes.join(' ')}
-              onClick={() => onSquare(sq)}
+              className={`sq ${(r + f) % 2 ? 'dark' : 'light'}`}
+              // Mouse and touch are handled by the board; this is for keyboard users.
+              onClick={(e) => e.detail === 0 && onKeySquare(sq)}
               aria-label={
                 cell ? `${sq}, ${cell.color === 'w' ? 'white' : 'black'} ${PIECE_NAME[cell.type]}` : `${sq}, empty`
               }
             >
+              {(sq === lastFrom || sq === lastTo) && <span className="ov last" />}
+              {selected === sq && <span className="ov sel" />}
+              {sq === checkSquare && <span className="ov check" />}
               {cell && (
-                <span className={`pc ${cell.color}`}>
+                <span className={`pc ${cell.color}${dragFrom === sq ? ' lifted' : ''}`}>
                   {GLYPH[cell.type]}
                   {'\uFE0E'}
                 </span>
               )}
+              {targetSet.has(sq) && <span className={cell ? 'hint ring' : 'hint'} />}
               {bottomRow && <i className="coord file">{FILES[f]}</i>}
               {leftCol && <i className="coord rank">{8 - r}</i>}
             </button>
@@ -83,13 +96,16 @@ function PlayerBar({ name, id, toMove, online, label }) {
 
 /* ---------- One game ---------- */
 
-function GameView({ game, names, user, online, onJoin, onCancel }) {
+function GameView({ game, names, user, online, onJoin, onCancel, onSync }) {
   const [pending, setPending] = useState(null);
   const [selected, setSelected] = useState(null);
   const [promo, setPromo] = useState(null);
   const [error, setError] = useState('');
   const [flip, setFlip] = useState(false);
+  const [drag, setDrag] = useState(null);
   const movesRef = useRef(null);
+  const boardRef = useRef(null);
+  const dragRef = useRef(null);
 
   // A fresh position from the server replaces our guess.
   useEffect(() => {
@@ -150,18 +166,6 @@ function GameView({ game, names, user, online, onJoin, onCancel }) {
     status = `Watching. ${turn === 'w' ? whiteName : blackName} to move.`;
   }
 
-  function tap(sq) {
-    if (!myTurn) return;
-    const hit = targets.find((m) => m.to === sq);
-    if (hit) {
-      if (hit.promotion) setPromo({ from: selected, to: sq });
-      else play(selected, sq);
-      return;
-    }
-    const piece = chess.get(sq);
-    setSelected(piece && piece.color === myColor ? sq : null);
-  }
-
   async function play(from, to, promotion) {
     setSelected(null);
     setPromo(null);
@@ -201,16 +205,112 @@ function GameView({ game, names, user, online, onJoin, onCancel }) {
       game_result: result,
       game_reason: reason,
     });
-    if (error) {
-      setPending(null);
-      setError(error.message);
-    }
+    if (error) setError(error.message);
+    // Always re-read the game, so the board matches the server even if the live connection lags.
+    await onSync();
+    if (error) setPending(null);
   }
+
+  function chooseMove(from, to, hit) {
+    if (hit.promotion) setPromo({ from, to });
+    else play(from, to);
+  }
+
+  // Which square is under a finger or cursor.
+  function squareAt(clientX, clientY) {
+    const el = boardRef.current;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const col = Math.floor(((clientX - r.left) / r.width) * 8);
+    const row = Math.floor(((clientY - r.top) / r.height) * 8);
+    if (col < 0 || col > 7 || row < 0 || row > 7) return null;
+    const f = flipped ? 7 - col : col;
+    const rankIndex = flipped ? 7 - row : row;
+    return FILES[f] + (8 - rankIndex);
+  }
+
+  // Tap a piece, then a square. Also used by the keyboard.
+  function tap(sq) {
+    if (!myTurn) return;
+    const hit = targets.find((m) => m.to === sq);
+    if (hit) {
+      chooseMove(selected, sq, hit);
+      return;
+    }
+    const piece = chess.get(sq);
+    if (piece && piece.color === myColor) setSelected(selected === sq ? null : sq);
+    else setSelected(null);
+  }
+
+  const handlers = {
+    onPointerDown(e) {
+      if (!myTurn || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      const sq = squareAt(e.clientX, e.clientY);
+      if (!sq) return;
+      const hit = selected ? targets.find((m) => m.to === sq) : null;
+      if (hit) {
+        e.preventDefault();
+        chooseMove(selected, sq, hit);
+        return;
+      }
+      const piece = chess.get(sq);
+      if (piece && piece.color === myColor) {
+        e.preventDefault();
+        dragRef.current = {
+          id: e.pointerId,
+          from: sq,
+          x: e.clientX,
+          y: e.clientY,
+          moved: false,
+          wasSelected: selected === sq,
+        };
+        setSelected(sq);
+        try {
+          boardRef.current?.setPointerCapture(e.pointerId);
+        } catch {}
+      } else {
+        setSelected(null);
+      }
+    },
+    onPointerMove(e) {
+      const d = dragRef.current;
+      if (!d || e.pointerId !== d.id) return;
+      if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
+      d.moved = true;
+      const size = boardRef.current ? boardRef.current.getBoundingClientRect().width / 8 : 48;
+      setDrag({ x: e.clientX, y: e.clientY, from: d.from, size });
+    },
+    onPointerUp(e) {
+      const d = dragRef.current;
+      if (!d || e.pointerId !== d.id) return;
+      dragRef.current = null;
+      setDrag(null);
+      try {
+        boardRef.current?.releasePointerCapture(e.pointerId);
+      } catch {}
+      if (d.moved) {
+        const sq = squareAt(e.clientX, e.clientY);
+        const hit = sq && chess.moves({ square: d.from, verbose: true }).find((m) => m.to === sq);
+        if (hit) chooseMove(d.from, sq, hit);
+        // Dropped somewhere illegal: the piece stays selected.
+      } else if (d.wasSelected) {
+        setSelected(null);
+      }
+    },
+    onPointerCancel() {
+      dragRef.current = null;
+      setDrag(null);
+    },
+    onContextMenu(e) {
+      e.preventDefault();
+    },
+  };
 
   async function resign() {
     if (!window.confirm('Resign this game?')) return;
     const { error } = await supabase.rpc('chess_resign', { gid: game.id });
     if (error) setError(error.message);
+    onSync();
   }
 
   const pairs = [];
@@ -224,11 +324,13 @@ function GameView({ game, names, user, online, onJoin, onCancel }) {
     ? { name: blackName, id: game.black_id, color: 'b', label: 'Black' }
     : { name: whiteName, id: game.white_id, color: 'w', label: 'White' };
   const isCreator = game.creator_id === user.id;
+  const ghostPiece = drag ? chess.get(drag.from) : null;
 
   return (
     <div className="gamewrap">
       <PlayerBar {...top} online={online} toMove={live && turn === top.color} />
       <Board
+        boardRef={boardRef}
         chess={chess}
         flipped={flipped}
         selected={selected}
@@ -236,9 +338,22 @@ function GameView({ game, names, user, online, onJoin, onCancel }) {
         lastFrom={lastFrom}
         lastTo={lastTo}
         checkSquare={checkSquare}
-        onSquare={tap}
+        dragFrom={drag?.from ?? null}
+        handlers={handlers}
+        onKeySquare={tap}
       />
       <PlayerBar {...bottom} online={online} toMove={live && turn === bottom.color} />
+
+      {drag && ghostPiece && (
+        <span
+          className={`pc ghost ${ghostPiece.color}`}
+          style={{ left: drag.x, top: drag.y, fontSize: drag.size * 0.82 }}
+          aria-hidden="true"
+        >
+          {GLYPH[ghostPiece.type]}
+          {'\uFE0E'}
+        </span>
+      )}
 
       <p className="statusline" role="status">
         {status}
@@ -265,6 +380,9 @@ function GameView({ game, names, user, online, onJoin, onCancel }) {
       <div className="gamebtns">
         <button className="outline small-btn" onClick={() => setFlip((f) => !f)}>
           Flip board
+        </button>
+        <button className="outline small-btn" onClick={() => onSync()}>
+          Refresh
         </button>
         {game.status === 'open' && !isCreator && (
           <button className="primary small-btn" onClick={() => onJoin(game.id)}>
@@ -371,6 +489,11 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
     setLoaded(true);
   }, []);
 
+  const refreshGame = useCallback(async (id) => {
+    const { data } = await supabase.from('chess_games').select('*').eq('id', id).maybeSingle();
+    if (data) setGames((prev) => [data, ...prev.filter((g) => g.id !== data.id)].sort(byRecent));
+  }, []);
+
   const loadNames = useCallback(async () => {
     const { data } = await supabase.from('profiles').select('id, username');
     setNames(Object.fromEntries((data ?? []).map((p) => [p.id, p.username])));
@@ -387,17 +510,30 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
           return;
         }
         const row = payload.new;
-        setGames((prev) =>
-          [row, ...prev.filter((g) => g.id !== row.id)].sort(
-            (a, b) => new Date(b.updated_at) - new Date(a.updated_at)
-          )
-        );
+        setGames((prev) => [row, ...prev.filter((g) => g.id !== row.id)].sort(byRecent));
       })
       .subscribe();
     return () => {
       supabase.removeChannel(channel);
     };
   }, [loadGames, loadNames]);
+
+  // While a game is open, check it every few seconds as a backup for the live connection.
+  useEffect(() => {
+    if (!openId) return;
+    const t = setInterval(() => refreshGame(openId), 4000);
+    return () => clearInterval(t);
+  }, [openId, refreshGame]);
+
+  // Coming back to the tab (common on iPad): catch up straight away.
+  useEffect(() => {
+    const onVis = () => {
+      if (document.hidden) return;
+      loadGames();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [loadGames]);
 
   // Someone new showed up in a game: fetch the names again.
   useEffect(() => {
@@ -477,6 +613,7 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
               online={online}
               onJoin={join}
               onCancel={cancel}
+              onSync={() => refreshGame(openGame.id)}
             />
           ) : (
             <p className="empty">{loaded ? 'That game is gone.' : 'Loading game…'}</p>
@@ -505,7 +642,7 @@ export default function ChessRoom({ user, online, dot, onMenu, onSettings }) {
                   </button>
                 </div>
               )}
-              <p className="hint">
+              <p className="hint-text">
                 Start a game and anyone in the chat can accept it. There is no clock, so you can play whenever.
               </p>
             </div>
